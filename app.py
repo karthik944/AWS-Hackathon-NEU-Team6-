@@ -90,8 +90,14 @@ if st.button("Analyze & Execute", type="primary"):
     
     doc_text = st.session_state.get("doc_text", "")
     
+    # SAFETY TRUNCATION: Limit document to ~25k chars to prevent timeouts/overflows
+    if len(doc_text) > 25000:
+        doc_text = doc_text[:25000] + "\n\n[...Document Truncated for Speed...]"
+    
     # Only append document text if it actually exists
     combined_input = f"{user_text}\n\n[DOCUMENT CONTENT]:\n{doc_text}" if doc_text else user_text
+    
+    # ... rest of the code remains the same ...
     
     if not combined_input.strip(): 
         st.warning("Please provide text or a document.")

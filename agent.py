@@ -12,11 +12,20 @@ SKILLS = {
     "extract_info": {"privacy_mode": "local_only", "desc": "Extract dates, deadlines, and amounts."}
 }
 
-def llm_generate(prompt, system="You are a helpful assistant.", timeout=45):
+# Change the default timeout from 45 to 180
+def llm_generate(prompt, system="You are a helpful assistant.", timeout=180):
     try:
         resp = requests.post(OLLAMA_URL, 
-            json={"model": MODEL, "prompt": prompt, "system": system, "stream": False, "options": {"num_ctx": 4096}}, 
-            timeout=timeout)
+            json={
+                "model": MODEL, 
+                "prompt": prompt, 
+                "system": system, 
+                "stream": False, 
+                "options": {
+                    "num_ctx": 4096  # Llama 3 context window
+                }
+            }, 
+            timeout=timeout) # This uses the new 180s limit
         resp.raise_for_status()
         text = resp.json().get("response", "").strip()
         return text if text else "[Error: Empty Response]"
@@ -56,18 +65,23 @@ def run_router(text):
     - draft_reply: User wants to WRITE, COMPOSE, or DRAFT a communication (email, letter, response).
       (Keywords: draft, write, reply, respond, compose, send)
     - extract_info: User wants structured data (dates, money) extracted from text.
-      (Keywords: extract, find deadlines, budget, amount, summarize data)
-    - ask_and_assist: General chat, jokes, math, alarms, or requests that don't fit the above.
+      (Keywords: extract, find deadlines, budget, amount, table of data)
+    - ask_and_assist: General chat, summaries, explanations, or requests that don't fit the above.
+      (Keywords: summarize, analyze, explain, what is this, chat)
     """
     
-    # 2. Few-Shot Prompting (Reinforcing "Ignore Context")
+    # 2. Few-Shot Prompting (Explicitly teaching "Analyze" = "Chat")
     examples = """
     EXAMPLES:
     User: "Check if Apex is a scam." -> {"tool": "verify_vendor"}
     User: "Draft a reply to Apex." -> {"tool": "draft_reply"}
-    User: "Set an alarm for 8am." -> {"tool": "ask_and_assist"} (Reason: This is a general command, not a drafting task.)
-    User: "Tell me a joke." -> {"tool": "ask_and_assist"}
-    User: "Summarize this file." -> {"tool": "ask_and_assist"} (Reason: Summarization is a general task, unless extracting specific data.)
+    User: "Extract the deadlines from this file." -> {"tool": "extract_info"}
+    
+    User: "Analyze this file." -> {"tool": "ask_and_assist"} 
+    (Reason: "Analyze" without specific targets usually means "Summarize/Explain", which is a general task.)
+    
+    User: "Summarize this PDF." -> {"tool": "ask_and_assist"}
+    User: "What is this document about?" -> {"tool": "ask_and_assist"}
     """
     
     # 3. The Actual Prompt
@@ -83,7 +97,7 @@ def run_router(text):
     
     INSTRUCTION:
     1. Identify the PRIMARY ACTION.
-    2. If the request is a general command (alarm, weather, joke) -> Use 'ask_and_assist'.
+    2. If the user asks to "Analyze" or "Summarize" a document without asking for specific fields (money/dates), use 'ask_and_assist'.
     3. Return JSON ONLY: {{"tool": "..."}}
     """
     
@@ -95,7 +109,6 @@ def run_router(text):
     if tool not in SKILLS and tool != "ask_and_assist":
         return {"tool": "ask_and_assist"}
     return {"tool": tool}
-
 # --- SKILLS ---
 
 def skill_verify_vendor(text, api_key):
@@ -142,8 +155,32 @@ def skill_draft_reply(text):
     return {"draft": restored_draft, "redacted_draft": draft, "mapping": mapping, "safe_context": safe_text}
 
 def skill_extract_info(text):
-    example = '{"deadlines": ["2024-01-01"], "amounts": ["$500", "$15,000.50"]}'
-    resp = llm_generate(f"Extract all dates, deadlines, budgets, and monetary amounts from: {text[:2000]}. Return ONLY JSON matching: {example}", system="JSON only.")
+    # Improved Prompting: Separates Schema from Instructions to prevent Hallucination
+    prompt = f"""
+    ANALYSIS TASK:
+    Extract key structured data from the provided text.
+    
+    TARGET FIELDS:
+    - "deadlines": Specific dates (YYYY-MM-DD) associated with due dates or schedules.
+    - "amounts": Monetary values (e.g., $500, €150).
+    
+    CRITICAL RULES:
+    1. Return VALID JSON ONLY.
+    2. If no data is found for a field, return an EMPTY LIST [].
+    3. DO NOT hallucinate data.
+    4. DO NOT return example values.
+    
+    TEXT CONTENT:
+    {text[:4000]}
+    
+    OUTPUT FORMAT:
+    {{
+        "deadlines": [],
+        "amounts": []
+    }}
+    """
+    
+    resp = llm_generate(prompt, system="You are a strict Data Extraction API. Output JSON only.")
     return extract_json_robust(resp)
 
 def evaluate_draft(original, draft):
