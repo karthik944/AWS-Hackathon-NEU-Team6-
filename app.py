@@ -8,7 +8,6 @@ import privacy
 import fitz  # PyMuPDF
 
 # --- SYSTEM WARMUP ---
-# Forces the LLM into RAM so the user doesn't wait 30s on the first click
 @st.cache_resource
 def _warmup():
     try:
@@ -22,32 +21,38 @@ if _warmup():
 else:
     st.sidebar.error("🔴 LLM Offline")
 
-# --- SESSION STATE INITIALIZATION ---
+# --- SESSION STATE ---
 DEFAULTS = {
     "privacy_logs": [], 
     "search_logs": [], 
-    "api_key": "", 
     "doc_text": "",
     "_last_file": None
 }
 for k, v in DEFAULTS.items():
     if k not in st.session_state: st.session_state[k] = v
 
-# --- SIDEBAR CONFIGURATION ---
+# --- SIDEBAR & SECRETS ---
 with st.sidebar:
     st.header("⚙️ Agent Controls")
-    st.session_state.api_key = st.text_input("Linkup API Key (Optional)", type="password")
+    
+    # 1. Try to get key from Secrets (Best Practice), else empty
+    default_key = st.secrets.get("LINKUP_API_KEY", "")
+    
+    # 2. Allow user override in UI
+    st.session_state.api_key = st.text_input(
+        "Linkup API Key", 
+        value=default_key, 
+        type="password",
+        help="Leave empty to use Local Offline Cache."
+    )
     
     st.divider()
     
-    # System Health Indicators
     if privacy.nlp_active:
         st.success("🟢 NER Engine: Presidio (Active)")
     else:
         st.warning("🟡 NER Engine: Regex Fallback")
-        st.caption("Advanced name detection unavailable.")
 
-    # Live Redaction Log
     with st.expander("🛡️ Redaction Log", expanded=True):
         if not st.session_state.privacy_logs:
             st.caption("No redactions yet.")
@@ -55,7 +60,7 @@ with st.sidebar:
             st.text(f"📝 Rule: {log['rule']}")
             st.code(f"{log['original']} \n⬇️\n{log['redacted']}")
 
-# --- MAIN UI LAYOUT ---
+# --- MAIN UI ---
 st.title("🛡️ Secure Desktop Agent")
 
 col1, col2 = st.columns([1, 1])
@@ -64,49 +69,49 @@ with col1:
     uploaded_file = st.file_uploader("Upload Invoice (PDF/Text)")
 
 with col2:
-    user_text = st.text_area("User Context", height=150, value="Check this invoice from Apex. Is it safe to pay?")
+    user_text = st.text_area("User Context", height=150, placeholder="e.g., 'Check if this vendor is safe' or 'Draft a reply...'")
 
-# --- FILE PROCESSING LOGIC ---
+# --- FILE HANDLING LOGIC (FIXED) ---
 if uploaded_file:
-    # Only process if it's a new file (persists across reruns)
-    if st.session_state.get("_last_file") != uploaded_file.name:
-        if uploaded_file.name.endswith(".pdf"):
-            pdf = fitz.open(stream=uploaded_file.read(), filetype="pdf")
-            st.session_state["doc_text"] = "\n".join([page.get_text() for page in pdf])
-        else:
-            st.session_state["doc_text"] = uploaded_file.read().decode("utf-8", errors="ignore")
-        st.session_state["_last_file"] = uploaded_file.name
+    # Force read every time to catch content changes (e.g. AWS vs Cyberdyne)
+    if uploaded_file.name.endswith(".pdf"):
+        pdf = fitz.open(stream=uploaded_file.read(), filetype="pdf")
+        st.session_state["doc_text"] = "\n".join([page.get_text() for page in pdf])
+    else:
+        st.session_state["doc_text"] = uploaded_file.read().decode("utf-8", errors="ignore")
+else:
+    # If user removes file, WIPE the context from memory
+    st.session_state["doc_text"] = "" 
+    st.session_state["_last_file"] = None
+
 
 # --- EXECUTION LOGIC ---
 if st.button("Analyze & Execute", type="primary"):
     
-    # Combine Context + Document
     doc_text = st.session_state.get("doc_text", "")
+    
+    # Only append document text if it actually exists
     combined_input = f"{user_text}\n\n[DOCUMENT CONTENT]:\n{doc_text}" if doc_text else user_text
     
     if not combined_input.strip(): 
         st.warning("Please provide text or a document.")
         st.stop()
 
-    # START PROCESSING
-    # We use a placeholder for tool selection so variables are available outside the block
     tool = None
     result = None
     
     with st.status("🧠 Processing...", expanded=True) as status:
         
-        # 1. Router
         status.write("Routing intent...")
         decision = agent.run_router(combined_input)
         tool = decision.get("tool", "ask_and_assist")
         st.write(f"Selected Tool: **{tool}**")
         
-        # 2. Execute Skill (Inside Status)
         if tool == "verify_vendor":
             status.update(label="Verifying Vendor...", state="running")
+            # PASS THE KEY HERE
             result = agent.skill_verify_vendor(combined_input, st.session_state.api_key)
             
-            # Log to Sidebar
             st.session_state.privacy_logs.append({
                 "rule": "allow_extracted_target", 
                 "original": combined_input[:80] + "...", 
@@ -117,7 +122,6 @@ if st.button("Analyze & Execute", type="primary"):
             status.update(label="Drafting...", state="running")
             result = agent.skill_draft_reply(combined_input)
             
-            # Log to Sidebar
             st.session_state.privacy_logs.append({
                 "rule": "strict (redact all)", 
                 "original": combined_input[:80] + "...", 
@@ -132,24 +136,21 @@ if st.button("Analyze & Execute", type="primary"):
             status.update(label="Responding...", state="running")
             result = agent.llm_generate(combined_input)
 
-        # 3. Close Status (Critical for UI nesting)
         status.update(label="Complete!", state="complete", expanded=False)
 
-    # --- DISPLAY RESULTS (Outside Status Container) ---
+    # --- RENDER RESULTS ---
     
     if tool == "verify_vendor" and result:
         st.subheader(f"Risk Assessment: {result['vendor']}")
         
-        # Cost Indicator
         src = result.get('source', 'Unknown')
         if "Live" in src: 
-            st.caption(f"💸 Source: {src} (Real Cost)")
+            st.caption(f"💸 Source: {src} (Real-Time Web Data)")
         else: 
-            st.caption(f"⚡ Source: {src} (Free/Cached)")
+            st.caption(f"⚡ Source: {src} (Zero-Cost Local Cache)")
 
         st.info(result['summary'])
         
-        # Expanders work fine here because we are outside st.status
         for source in result['results']:
             with st.expander(source['title']):
                 st.write(source['snippet'])
@@ -166,7 +167,6 @@ if st.button("Analyze & Execute", type="primary"):
         with tab2:
             st.code(result['redacted_draft'])
         
-        # Compliance Audit (Sidebar)
         with st.sidebar.expander("✅ Compliance Audit", expanded=True):
             with st.spinner("Auditing..."):
                 audit = agent.evaluate_draft(result['safe_context'], result['redacted_draft'])

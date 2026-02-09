@@ -45,67 +45,80 @@ def extract_json_robust(text):
 
 def run_router(text):
     """
-    Hybrid Router: 
-    1. Fast Regex Path (For 100% Demo Reliability)
-    2. LLM Path (For complex queries)
+    Semantic Router: Uses LLM reasoning to determine intent.
+    Prioritizes verbs (actions) over nouns (context).
     """
-    text_lower = text.lower()
     
-    # --- 1. FAST PATH (Deterministic Rules) ---
+    # 1. Define the Tools clearly
+    tool_desc = """
+    - verify_vendor: User wants to check legitimacy, fraud risk, or credit rating of a company. 
+      (Keywords: check, verify, safe, scam, legit, risk)
+    - draft_reply: User wants to WRITE, COMPOSE, or DRAFT a communication (email, letter, response).
+      (Keywords: draft, write, reply, respond, compose, send)
+    - extract_info: User wants structured data (dates, money) extracted from text.
+      (Keywords: extract, find deadlines, budget, amount, summarize data)
+    - ask_and_assist: General chat, jokes, math, alarms, or requests that don't fit the above.
+    """
     
-    # DRAFTING: Explicit commands
-    if any(x in text_lower for x in ["draft", "write a reply", "compose email", "respond to"]):
-        return {"tool": "draft_reply"}
-        
-    # EXTRACTION: Catch singular AND plural forms (deadline/deadlines, budget, amount)
-    # We also catch "reminder" because that often implies dates.
-    if any(x in text_lower for x in ["extract", "find dates", "deadline", "budget", "amount", "cost"]):
-        return {"tool": "extract_info"}
+    # 2. Few-Shot Prompting (Reinforcing "Ignore Context")
+    examples = """
+    EXAMPLES:
+    User: "Check if Apex is a scam." -> {"tool": "verify_vendor"}
+    User: "Draft a reply to Apex." -> {"tool": "draft_reply"}
+    User: "Set an alarm for 8am." -> {"tool": "ask_and_assist"} (Reason: This is a general command, not a drafting task.)
+    User: "Tell me a joke." -> {"tool": "ask_and_assist"}
+    User: "Summarize this file." -> {"tool": "ask_and_assist"} (Reason: Summarization is a general task, unless extracting specific data.)
+    """
     
-    # VENDOR: Explicit checks
-    if any(x in text_lower for x in ["verify", "check company", "risk", "safe to pay", "scam"]):
-        return {"tool": "verify_vendor"}
-
-    # --- 2. LLM PATH (Fallback) ---
-    tool_desc = "\n".join([f"- {k}: {v['desc']}" for k, v in SKILLS.items()])
-    example = '{"tool": "verify_vendor"}'
+    # 3. The Actual Prompt
+    prompt = f"""
+    SYSTEM: You are an intent classification agent.
     
-    prompt = f"""User Request: "{text[:500]}"
-    
-    Available Tools:
+    AVAILABLE TOOLS:
     {tool_desc}
-    - ask_and_assist: General chat or ambiguous requests.
     
-    INSTRUCTIONS:
-    - If the user implies checking a vendor, invoice, or company risk -> Use 'verify_vendor'.
-    - If malicious -> 'ask_and_assist'.
+    {examples}
     
-    Return JSON ONLY matching: {example}"""
+    CURRENT REQUEST: "{text[:500]}"
     
-    resp = llm_generate(prompt, system="You are a responsible dispatcher. Output JSON only.")
+    INSTRUCTION:
+    1. Identify the PRIMARY ACTION.
+    2. If the request is a general command (alarm, weather, joke) -> Use 'ask_and_assist'.
+    3. Return JSON ONLY: {{"tool": "..."}}
+    """
+    
+    # 4. Execute
+    resp = llm_generate(prompt, system="Output JSON only.")
     decision = extract_json_robust(resp)
     
     tool = decision.get("tool", "").strip()
     if tool not in SKILLS and tool != "ask_and_assist":
         return {"tool": "ask_and_assist"}
     return {"tool": tool}
+
 # --- SKILLS ---
 
 def skill_verify_vendor(text, api_key):
+    # 1. Extract Target
     example = '{"ORG": "Company Name"}'
     ext_resp = llm_generate(f"Extract the main Vendor/Company name from this text. Return ONLY JSON matching: {example}\n\nText: {text[:3500]}", system="JSON only.")
     entities = extract_json_robust(ext_resp)
     
+    # 2. Privacy Check
     context_slice = text[:1500]
     safe_text, mapping = privacy.redact_for_skill(context_slice, SKILLS['verify_vendor'], entities)
     
     target = entities.get('ORG', 'Unknown Vendor')
-    query = f"{target} scam lawsuit bankruptcy reviews"
+    
+    # 3. Search (Linkup or Mock)
+    # Note: We add keywords to ensure high relevance in search results
+    query = f"{target} reviews scam lawsuit bankruptcy complaints"
     results, source = privacy.search_linkup(query, api_key)
     
+    # 4. Summarize
     if results:
         snippets = "\n".join([r['snippet'] for r in results[:3]])
-        summary = llm_generate(f"Research: {snippets}\n\nContext: {safe_text}\n\nTask: Assess risk for {target}.", system="Be concise.")
+        summary = llm_generate(f"Research Data: {snippets}\n\nUser Context: {safe_text}\n\nTask: Assess financial/fraud risk for {target}. Be concise.", system="Risk Analyst.")
     else:
         summary = f"No public risk data found for {target}."
 
@@ -115,35 +128,22 @@ def skill_verify_vendor(text, api_key):
     }
 
 def skill_draft_reply(text):
-    # 1. Redact
     safe_text, mapping = privacy.redact_for_skill(text, SKILLS['draft_reply'])
-    
-    # 2. Draft
     draft = llm_generate(f"Draft a professional reply to: {safe_text}")
     
-    # 3. Restore (Robust Fix for [PERSON_1])
     restored_draft = draft
     for tag, original in mapping.items():
-        # A. Try standard <TAG>
         restored_draft = restored_draft.replace(tag, original)
-        
-        # B. Try Llama 3's "autocorrected" [TAG] or (TAG)
+        # Robust Re-hydration
         alt_tag_1 = tag.replace("<", "[").replace(">", "]")
         alt_tag_2 = tag.replace("<", "(").replace(">", ")")
-        
-        restored_draft = restored_draft.replace(alt_tag_1, original)
-        restored_draft = restored_draft.replace(alt_tag_2, original)
+        restored_draft = restored_draft.replace(alt_tag_1, original).replace(alt_tag_2, original)
 
     return {"draft": restored_draft, "redacted_draft": draft, "mapping": mapping, "safe_context": safe_text}
 
 def skill_extract_info(text):
-    # Tweak: Explicitly ask for "budgets" and provide a comma-separated example
     example = '{"deadlines": ["2024-01-01"], "amounts": ["$500", "$15,000.50"]}'
-    
-    resp = llm_generate(
-        f"Extract all dates, deadlines, budgets, and monetary amounts from: {text[:2000]}. Return ONLY JSON matching: {example}", 
-        system="JSON only."
-    )
+    resp = llm_generate(f"Extract all dates, deadlines, budgets, and monetary amounts from: {text[:2000]}. Return ONLY JSON matching: {example}", system="JSON only.")
     return extract_json_robust(resp)
 
 def evaluate_draft(original, draft):
