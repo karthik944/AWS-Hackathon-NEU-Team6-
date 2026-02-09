@@ -61,7 +61,9 @@ ollama run llama3:8b-instruct-q4_K_M
 
 ### How to run: 
 Start the Ollama Server (if it's not already running):
+
 ollama serve
 
 Launch the Agent:
+
 streamlit run app.py
